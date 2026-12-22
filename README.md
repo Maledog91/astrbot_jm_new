@@ -12,7 +12,7 @@
     <a href="https://github.com/AstrBotDevs/AstrBot" target="_blank"><img src="https://img.shields.io/badge/AstrBot-Plugin-orange?style=flat-square" alt="AstrBot"></a>
     <a href="https://www.python.org/" target="_blank"><img src="https://img.shields.io/badge/Python-3.10+-blue?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
     <img src="https://img.shields.io/badge/Core-Engine-red?style=flat-square" alt="Engine">
-    <a href="https://github.com/Maledog91/astrbot_jm_new/releases" target="_blank"><img src="https://img.shields.io/badge/Version-v1.0.4-green?style=flat-square" alt="Version"></a>
+    <a href="https://github.com/Maledog91/astrbot_jm_new/releases" target="_blank"><img src="https://img.shields.io/badge/Version-v1.0.6-green?style=flat-square" alt="Version"></a>
     <a href="./LICENSE" target="_blank"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square" alt="License"></a>
     <a href="https://github.com/Maledog91/astrbot_jm_new/issues" target="_blank"><img src="https://img.shields.io/badge/Status-Beta-yellow?style=flat-square" alt="Status"></a>
   </p>
@@ -41,13 +41,14 @@
 ## ✨ 功能特性
 
 - 🔍 **智能识图找本**：接入 Soutubot API，支持多重括号剥离、日文优先提取。自带 50% 相似度阈值拦截，低于该值不显示，防止污染结果。
-- 🧩 **jmcomic 版本检查**：使用找本指令时检查当前实际加载的 jmcomic 版本；低于 `2.7.16` 会在当前 QQ 群/私聊提醒并停止下本。后台会定时查询 PyPI 新版本，检测到更新后下次使用时提醒，可在插件配置中关闭或调整间隔。
+- 🧩 **jmcomic 自动更新**：后台定时查询 PyPI，发现新版本后会自动在 AstrBot 的 Python 环境中安装；安装完成后需要重启 AstrBot 生效。使用找本指令时还会检查当前实际加载的版本，低于 `2.7.16` 会提醒并停止下本。可在插件配置中关闭自动更新或调整检查间隔。
 - 📝 **文字精准搜本**：支持纯数字、专属 ID、关键词等模糊搜索，剔除严苛的相似度校验，繁简日文均可搜。
 - 📥 **多章节全本私发下载**：
   - **群聊触发，私聊收取**：发送下本指令后，机器人自动拉取群临时会话（或私聊），将完整的本子以合并转发的形式发送。
   - **严格顺序**：完全遵循 API 返回的顺序，杜绝“番外”乱序；单章内图片按文件名数字自然排序。
   - **超长图拼接**：每 10 页垂直拼接为一张超长图，画质高清（1080p）且体积优化。
   - **本地路径直发**：绕过 Base64 转换，直接让协议端读取本地文件，极大降低因数据包过大被风控吞包的概率。
+  - **临时目录清理**：每章处理结束立即删除临时目录；插件启动时清空缓存；后台清理会等待下本空闲，避免误删正在下载的文件。
   - **会话预热机制**：群聊私发前自动发送文字预热，激活临时会话通道后再发合并转发。
 - 🛡️ **全局拦截与权限**：
   - **全局白名单**：开启后，不在名单内的用户无法使用任何插件功能。
@@ -66,7 +67,7 @@
    - **文字搜本**：发送 `小祥搜本 <关键词>` 
    - **识图找本**：引用一张图片，发送 `小祥找本`
    - **下载本子**：引用搜本结果发送 `小祥下本`；或直接发送 `小祥下本 <ID>`
-4. **jmcomic 依赖**：下本功能需要 `jmcomic>=2.7.16`，插件会按 `requirements.txt` 安装/升级；更新后建议重启 AstrBot，确认日志中加载到的版本。
+4. **jmcomic 依赖**：下本功能需要 `jmcomic>=2.7.16`；插件会按 `requirements.txt` 安装/升级，并在后台自动更新。安装或更新后请重启 AstrBot，确认日志里加载到的是新版。
 
 ## ⚠️ 重要注意事项
 

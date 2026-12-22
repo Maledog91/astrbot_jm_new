@@ -12,6 +12,8 @@ import io
 import uuid
 import unicodedata
 import importlib
+import sys
+from importlib import metadata as importlib_metadata
 from pathlib import Path
 from astrbot.api import logger
 from astrbot.api.event import filter, AstrMessageEvent
@@ -26,7 +28,7 @@ except ImportError:
 
 CACHE_DIR = Path("data/plugin_data/astrbot_jm_new/cache").absolute()
 
-@register("astrbot_jm_new", "X", "小祥找本", "v1.0.4")
+@register("astrbot_jm_new", "X", "小祥找本", "v1.0.6")
 class XiaoXiangJM(Star):
     def __init__(self, context: Context, config: dict = None):
         super().__init__(context)
@@ -64,9 +66,15 @@ class XiaoXiangJM(Star):
             self.update_check_interval = max(300, int(cfg.get("update_check_interval", 86400)))
         except Exception:
             self.update_check_interval = 86400
+        self.auto_update_jmcomic = bool(cfg.get("auto_update_jmcomic", True))
         self._latest_jmcomic_version = None
         self._jmcomic_update_notice_last = {}
         self._jmcomic_update_task = None
+        self._jmcomic_auto_install_lock = asyncio.Lock()
+        self._jmcomic_auto_install_running = False
+        self._jmcomic_auto_install_last_attempt = 0.0
+        self._jmcomic_auto_install_last_error = None
+        self._jmcomic_auto_install_last_success = None
         
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.clean_all_cache_now()
@@ -77,7 +85,7 @@ class XiaoXiangJM(Star):
             logger.info(f"【小祥找本】当前加载的 jmcomic 版本: {current_version}")
         else:
             logger.warning(f"【小祥找本】jmcomic 未加载: {import_error}")
-        if self.update_notice_enabled:
+        if self.update_notice_enabled or self.auto_update_jmcomic:
             self._jmcomic_update_task = asyncio.create_task(self.jmcomic_update_check_loop())
 
     @staticmethod
@@ -95,6 +103,86 @@ class XiaoXiangJM(Star):
             return True, str(getattr(mod, "__version__", "") or "未知"), None
         except Exception as e:
             return False, None, f"{type(e).__name__}: {e}"
+
+    @staticmethod
+    def _get_installed_jmcomic_version():
+        try:
+            return str(importlib_metadata.version("jmcomic"))
+        except Exception:
+            return None
+
+    def _jmcomic_auto_target(self):
+        installed = self._get_installed_jmcomic_version()
+        available, loaded, _ = self._get_loaded_jmcomic()
+        latest = self._latest_jmcomic_version
+        if latest and (
+            not installed or self._version_tuple(latest) > self._version_tuple(installed)
+        ):
+            return f"jmcomic=={latest}", latest
+        if (not available) or self._version_tuple(loaded) < self._version_tuple(self.min_jmcomic_version):
+            if not installed or self._version_tuple(installed) < self._version_tuple(self.min_jmcomic_version):
+                return f"jmcomic>={self.min_jmcomic_version}", self.min_jmcomic_version
+        return None, None
+
+    async def _auto_update_jmcomic_if_needed(self):
+        if not self.auto_update_jmcomic:
+            return
+        if self._jmcomic_auto_install_running:
+            return
+        if time.time() - self._jmcomic_auto_install_last_attempt < 60:
+            return
+        async with self._jmcomic_auto_install_lock:
+            if self._jmcomic_auto_install_running:
+                return
+            if time.time() - self._jmcomic_auto_install_last_attempt < 60:
+                return
+            spec, target = self._jmcomic_auto_target()
+            if not spec:
+                return
+            self._jmcomic_auto_install_running = True
+            self._jmcomic_auto_install_last_attempt = time.time()
+            self._jmcomic_auto_install_last_error = None
+            try:
+                env = os.environ.copy()
+                env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+                env["PIP_NO_INPUT"] = "1"
+                cmd = [
+                    sys.executable, "-m", "pip", "install", "--upgrade",
+                    "--disable-pip-version-check", "--no-input", spec,
+                ]
+                logger.info(f"【小祥找本】开始自动更新 jmcomic: {spec}")
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=env,
+                )
+                try:
+                    out, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    raise RuntimeError("pip install 超时（180 秒）")
+                text = (out or b"").decode("utf-8", errors="replace")
+                if text:
+                    tail = "\n".join(text.strip().splitlines()[-8:])
+                    logger.info(f"【小祥找本】自动更新 jmcomic 输出:\n{tail}")
+                if proc.returncode != 0:
+                    raise RuntimeError(f"pip install 返回码 {proc.returncode}")
+                try:
+                    importlib_metadata.invalidate_caches()
+                    importlib.invalidate_caches()
+                except Exception:
+                    pass
+                self._jmcomic_auto_install_last_success = target
+                logger.info(f"【小祥找本】jmcomic {target} 已自动安装，需要重启 AstrBot 后生效")
+            except Exception as e:
+                self._jmcomic_auto_install_last_error = f"{type(e).__name__}: {e}"
+                logger.error(f"【小祥找本】自动更新 jmcomic 失败: {self._jmcomic_auto_install_last_error}")
+            finally:
+                self._jmcomic_auto_install_running = False
 
     async def _fetch_latest_jmcomic_version(self):
         urls = [
@@ -125,6 +213,10 @@ class XiaoXiangJM(Star):
                 await self._fetch_latest_jmcomic_version()
             except Exception as e:
                 logger.debug(f"检查 jmcomic 最新版本失败: {e}")
+            try:
+                await self._auto_update_jmcomic_if_needed()
+            except Exception as e:
+                logger.debug(f"自动更新 jmcomic 失败: {e}")
             await asyncio.sleep(self.update_check_interval)
 
     def _maybe_update_notice(self, key, msg):
@@ -137,32 +229,103 @@ class XiaoXiangJM(Star):
 
     def _check_jmcomic_update_notice(self, is_download, notice_key):
         available, version, import_error = self._get_loaded_jmcomic()
+        installed = self._get_installed_jmcomic_version()
+        installed_v = self._version_tuple(installed) if installed else (0, 0, 0)
+        loaded_v = self._version_tuple(version) if available else (0, 0, 0)
+        pending_restart = bool(installed and installed_v > loaded_v)
+        auto_running = self._jmcomic_auto_install_running
+        auto_failed = bool(self.auto_update_jmcomic and self._jmcomic_auto_install_last_error)
+
         if not available:
-            return True, (
-                f"❌ 小祥找本缺少 jmcomic 依赖，无法使用。"
-                f"请管理员在 AstrBot 后台安装 jmcomic>={self.min_jmcomic_version} 后重启 AstrBot。"
-            )
+            if installed and pending_restart:
+                msg = (
+                    f"🔄 jmcomic {installed} 已安装，但当前进程仍未加载成功；"
+                    f"请重启 AstrBot，若仍失败请检查依赖。"
+                )
+            elif auto_running:
+                msg = "⏳ 小祥找本正在后台自动安装 jmcomic，请稍后重启 AstrBot。"
+            elif auto_failed:
+                msg = (
+                    f"❌ 小祥找本缺少 jmcomic，自动安装失败。"
+                    f"请管理员手动安装 jmcomic>={self.min_jmcomic_version} 后重启 AstrBot。"
+                )
+            elif self.auto_update_jmcomic:
+                msg = (
+                    f"❌ 小祥找本缺少 jmcomic，将在后台自动安装；"
+                    f"安装完成后请重启 AstrBot。"
+                )
+            else:
+                msg = (
+                    f"❌ 小祥找本缺少 jmcomic 依赖，无法使用。"
+                    f"请管理员在 AstrBot 后台安装 jmcomic>={self.min_jmcomic_version} 后重启 AstrBot。"
+                )
+            return True, msg
 
         version_text = str(version)
-        if self._version_tuple(version) < self._version_tuple(self.min_jmcomic_version):
-            msg = (
-                f"⚠️ 小祥找本需要更新 jmcomic：当前 {version_text}，"
-                f"要求 >= {self.min_jmcomic_version}。"
-                f"请在 AstrBot 后台更新依赖后重启 AstrBot。"
-            )
+        if loaded_v < self._version_tuple(self.min_jmcomic_version):
+            if pending_restart:
+                msg = (
+                    f"🔄 jmcomic {installed} 已安装，当前进程仍在使用 {version_text}，"
+                    f"请重启 AstrBot 后生效。"
+                )
+            elif auto_running:
+                msg = (
+                    f"⏳ jmcomic 版本过低（当前 {version_text}），正在后台自动更新，"
+                    f"请稍后重启 AstrBot。"
+                )
+            elif auto_failed:
+                msg = (
+                    f"⚠️ jmcomic 版本过低（当前 {version_text}），自动更新失败。"
+                    f"请管理员手动更新到 >= {self.min_jmcomic_version} 后重启 AstrBot。"
+                )
+            elif self.auto_update_jmcomic:
+                msg = (
+                    f"⏳ jmcomic 版本过低（当前 {version_text}），将在后台自动更新；"
+                    f"完成后请重启 AstrBot。"
+                )
+            else:
+                msg = (
+                    f"⚠️ 小祥找本需要更新 jmcomic：当前 {version_text}，"
+                    f"要求 >= {self.min_jmcomic_version}。"
+                    f"请在 AstrBot 后台更新依赖后重启 AstrBot。"
+                )
             if is_download:
                 return True, msg
+            return False, self._maybe_update_notice(notice_key, msg)
+
+        if pending_restart:
+            msg = (
+                f"🔄 jmcomic {installed} 已安装，当前进程仍使用 {version_text}，"
+                f"请重启 AstrBot 后生效。"
+            )
             return False, self._maybe_update_notice(notice_key, msg)
 
         if (
             self.update_notice_enabled
             and self._latest_jmcomic_version
-            and self._version_tuple(self._latest_jmcomic_version) > self._version_tuple(version)
+            and self._version_tuple(self._latest_jmcomic_version) > loaded_v
         ):
-            msg = (
-                f"💡 小祥找本检测到 jmcomic 有新版本 {self._latest_jmcomic_version}"
-                f"（当前 {version_text}），建议更新。"
-            )
+            latest = self._latest_jmcomic_version
+            if auto_failed:
+                msg = (
+                    f"⚠️ 检测到 jmcomic 新版本 {latest}，但自动更新失败，"
+                    f"请管理员手动更新。"
+                )
+            elif auto_running:
+                msg = (
+                    f"⏳ 正在后台自动更新 jmcomic 到 {latest}，"
+                    f"完成后请重启 AstrBot。"
+                )
+            elif self.auto_update_jmcomic:
+                msg = (
+                    f"⏳ 检测到 jmcomic 新版本 {latest}，将自动更新；"
+                    f"完成后请重启 AstrBot。"
+                )
+            else:
+                msg = (
+                    f"💡 小祥找本检测到 jmcomic 有新版本 {latest}"
+                    f"（当前 {version_text}），建议更新。"
+                )
             return False, self._maybe_update_notice(notice_key, msg)
         return False, None
 
@@ -187,15 +350,19 @@ class XiaoXiangJM(Star):
                 else: item.unlink(missing_ok=True)
             except Exception: pass
 
+    async def _cleanup_stale_cache_once(self):
+        async with self.download_lock:
+            now = time.time()
+            for item in CACHE_DIR.iterdir():
+                if item.name == '.gitkeep': continue
+                if now - item.stat().st_mtime > 300:
+                    if item.is_dir(): shutil.rmtree(item, ignore_errors=True)
+                    else: item.unlink(missing_ok=True)
+
     async def clean_garbage_cache_task(self):
         while True:
             try:
-                now = time.time()
-                for item in CACHE_DIR.iterdir():
-                    if item.name == '.gitkeep': continue
-                    if now - item.stat().st_mtime > 300:
-                        if item.is_dir(): shutil.rmtree(item, ignore_errors=True)
-                        else: item.unlink(missing_ok=True)
+                await self._cleanup_stale_cache_once()
             except Exception: pass
             await asyncio.sleep(600)
 
@@ -654,72 +821,74 @@ class XiaoXiangJM(Star):
                         photo_id = ep["id"]
                         ep_name = ep["name"]
                         
-                        temp_dir = CACHE_DIR / f"JM_{album_id}_{i}_{uuid.uuid4().hex}"
-                        if temp_dir.exists(): shutil.rmtree(temp_dir)
-                        temp_dir.mkdir(parents=True, exist_ok=True)
-                        
-                        logger.info(f"【小祥排查】开始下载单章：{ep_name}，ID：{photo_id}")
-                        temp_pics = await asyncio.to_thread(self.download_single_chapter, photo_id, temp_dir)
-                        
-                        if not temp_pics:
-                            logger.error(f"【小祥排查】章节 {ep_name} 没有下载到图片")
-                            continue
-                            
-                        idx_str = str(i + 1)
-                        clean_name = re.sub(r'\s+', ' ', ep_name).strip()
-                        
-                        if clean_name and (idx_str in clean_name or f"第{idx_str}话" in clean_name):
-                            text_header = clean_name
-                        elif clean_name:
-                            text_header = f"第{idx_str}话 {clean_name}"
-                        else:
-                            text_header = f"第{idx_str}话"
-
-                        long_pics = []
-                        for k in range(0, len(temp_pics), 10):
-                            sub_chunk = temp_pics[k:k+10]
-                            out_path = str(temp_dir / f"long_{uuid.uuid4().hex}.jpg")
-                            if self.create_long_image(sub_chunk, out_path):
-                                long_pics.append(out_path)
-                            else:
-                                long_pics.extend(sub_chunk)
-                                
-                        nodes_data = []
-                        nodes_data.append({
-                            "type": "node",
-                            "data": {
-                                "user_id": self_id,
-                                "nickname": bot_name,
-                                "content": [{"type": "text", "data": {"text": text_header}}]
-                            }
-                        })
-                        
-                        for p in long_pics:
-                            content = [{"type": "image", "data": {"file": f"file://{p}"}}]
-                            nodes_data.append({"type": "node", "data": {"user_id": self_id, "nickname": bot_name, "content": content}})
-                                
                         try:
-                            if group_id:
-                                await event.bot.call_action("send_private_msg", user_id=target_user_id, group_id=int(group_id), message=[{"type": "text", "data": {"text": f"正在发送【{text_header}】..."}}])
-                                await asyncio.sleep(1.5)
-                                await event.bot.call_action("send_private_forward_msg", user_id=target_user_id, group_id=int(group_id), messages=nodes_data)
+                            temp_dir = CACHE_DIR / f"JM_{album_id}_{i}_{uuid.uuid4().hex}"
+                            if temp_dir.exists(): shutil.rmtree(temp_dir)
+                            temp_dir.mkdir(parents=True, exist_ok=True)
+                        
+                            logger.info(f"【小祥排查】开始下载单章：{ep_name}，ID：{photo_id}")
+                            temp_pics = await asyncio.to_thread(self.download_single_chapter, photo_id, temp_dir)
+                        
+                            if not temp_pics:
+                                logger.error(f"【小祥排查】章节 {ep_name} 没有下载到图片")
+                                continue
+                            
+                            idx_str = str(i + 1)
+                            clean_name = re.sub(r'\s+', ' ', ep_name).strip()
+                        
+                            if clean_name and (idx_str in clean_name or f"第{idx_str}话" in clean_name):
+                                text_header = clean_name
+                            elif clean_name:
+                                text_header = f"第{idx_str}话 {clean_name}"
                             else:
-                                await event.bot.call_action("send_private_forward_msg", user_id=target_user_id, messages=nodes_data)
+                                text_header = f"第{idx_str}话"
 
-                            logger.info(f"【小祥排查】{text_header} 合并转发发送成功")
-                            sent_count += 1
-                            await asyncio.sleep(2)
-                        except Exception as e:
-                            logger.error(f"【小祥排查】{text_header} 私聊发图失败: {e}")
-                            if not risk_blocked and not no_permission:
-                                try:
-                                    await event.bot.call_action("send_private_msg", user_id=target_user_id, group_id=int(group_id) if group_id else None, message=[{"type": "text", "data": {"text": "（探测消息，请忽略）"}}])
-                                    risk_blocked = True
-                                except Exception:
-                                    no_permission = True
+                            long_pics = []
+                            for k in range(0, len(temp_pics), 10):
+                                sub_chunk = temp_pics[k:k+10]
+                                out_path = str(temp_dir / f"long_{uuid.uuid4().hex}.jpg")
+                                if self.create_long_image(sub_chunk, out_path):
+                                    long_pics.append(out_path)
+                                else:
+                                    long_pics.extend(sub_chunk)
+                                
+                            nodes_data = []
+                            nodes_data.append({
+                                "type": "node",
+                                "data": {
+                                    "user_id": self_id,
+                                    "nickname": bot_name,
+                                    "content": [{"type": "text", "data": {"text": text_header}}]
+                                }
+                            })
+                        
+                            for p in long_pics:
+                                content = [{"type": "image", "data": {"file": f"file://{p}"}}]
+                                nodes_data.append({"type": "node", "data": {"user_id": self_id, "nickname": bot_name, "content": content}})
+                                
+                            try:
+                                if group_id:
+                                    await event.bot.call_action("send_private_msg", user_id=target_user_id, group_id=int(group_id), message=[{"type": "text", "data": {"text": f"正在发送【{text_header}】..."}}])
+                                    await asyncio.sleep(1.5)
+                                    await event.bot.call_action("send_private_forward_msg", user_id=target_user_id, group_id=int(group_id), messages=nodes_data)
+                                else:
+                                    await event.bot.call_action("send_private_forward_msg", user_id=target_user_id, messages=nodes_data)
+
+                                logger.info(f"【小祥排查】{text_header} 合并转发发送成功")
+                                sent_count += 1
+                                await asyncio.sleep(2)
+                            except Exception as e:
+                                logger.error(f"【小祥排查】{text_header} 私聊发图失败: {e}")
+                                if not risk_blocked and not no_permission:
+                                    try:
+                                        await event.bot.call_action("send_private_msg", user_id=target_user_id, group_id=int(group_id) if group_id else None, message=[{"type": "text", "data": {"text": "（探测消息，请忽略）"}}])
+                                        risk_blocked = True
+                                    except Exception:
+                                        no_permission = True
                                     
-                        if temp_dir.exists(): shutil.rmtree(temp_dir, ignore_errors=True)
-                        if no_permission: break
+                            if no_permission: break
+                        finally:
+                            if temp_dir.exists(): shutil.rmtree(temp_dir, ignore_errors=True)
                             
                     if no_permission:
                         if group_id: yield event.chain_result([At(qq=sender_id), Plain(" ⚠️ 私发失败，请添加小祥后私聊获取。")])
@@ -900,13 +1069,3 @@ class XiaoXiangJM(Star):
         except Exception as e:
             logger.error(f"报错: {traceback.format_exc()}")
             yield event.plain_result(f"❌ 主流程出错啦：{e}")
-        finally:
-            async def clean_cache_delayed():
-                await asyncio.sleep(10)
-                for f in CACHE_DIR.iterdir():
-                    try:
-                        if time.time() - f.stat().st_mtime > 10:
-                            if f.is_dir(): shutil.rmtree(f, ignore_errors=True)
-                            else: f.unlink(missing_ok=True)
-                    except: pass
-            asyncio.create_task(clean_cache_delayed())

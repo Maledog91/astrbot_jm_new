@@ -69,6 +69,11 @@
     "type": "bool",
     "default": true
   },
+  "auto_update_jmcomic": {
+    "description": "后台自动安装 jmcomic 新版本（安装后需重启 AstrBot 生效）",
+    "type": "bool",
+    "default": true
+  },
   "update_check_interval": {
     "description": "检查 PyPI 上 jmcomic 新版本的间隔（秒）",
     "type": "int",
