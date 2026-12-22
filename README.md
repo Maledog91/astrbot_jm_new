@@ -12,7 +12,7 @@
     <a href="https://github.com/AstrBotDevs/AstrBot" target="_blank"><img src="https://img.shields.io/badge/AstrBot-Plugin-orange?style=flat-square" alt="AstrBot"></a>
     <a href="https://www.python.org/" target="_blank"><img src="https://img.shields.io/badge/Python-3.10+-blue?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
     <img src="https://img.shields.io/badge/Core-Engine-red?style=flat-square" alt="Engine">
-    <a href="https://github.com/Maledog91/astrbot_jm_new/releases" target="_blank"><img src="https://img.shields.io/badge/Version-v1.0.2-green?style=flat-square" alt="Version"></a>
+    <a href="https://github.com/Maledog91/astrbot_jm_new/releases" target="_blank"><img src="https://img.shields.io/badge/Version-v1.0.4-green?style=flat-square" alt="Version"></a>
     <a href="./LICENSE" target="_blank"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square" alt="License"></a>
     <a href="https://github.com/Maledog91/astrbot_jm_new/issues" target="_blank"><img src="https://img.shields.io/badge/Status-Beta-yellow?style=flat-square" alt="Status"></a>
   </p>
@@ -41,6 +41,7 @@
 ## ✨ 功能特性
 
 - 🔍 **智能识图找本**：接入 Soutubot API，支持多重括号剥离、日文优先提取。自带 50% 相似度阈值拦截，低于该值不显示，防止污染结果。
+- 🧩 **jmcomic 版本检查**：使用找本指令时检查当前实际加载的 jmcomic 版本；低于 `2.7.16` 会在当前 QQ 群/私聊提醒并停止下本。后台会定时查询 PyPI 新版本，检测到更新后下次使用时提醒，可在插件配置中关闭或调整间隔。
 - 📝 **文字精准搜本**：支持纯数字、专属 ID、关键词等模糊搜索，剔除严苛的相似度校验，繁简日文均可搜。
 - 📥 **多章节全本私发下载**：
   - **群聊触发，私聊收取**：发送下本指令后，机器人自动拉取群临时会话（或私聊），将完整的本子以合并转发的形式发送。
@@ -65,6 +66,7 @@
    - **文字搜本**：发送 `小祥搜本 <关键词>` 
    - **识图找本**：引用一张图片，发送 `小祥找本`
    - **下载本子**：引用搜本结果发送 `小祥下本`；或直接发送 `小祥下本 <ID>`
+4. **jmcomic 依赖**：下本功能需要 `jmcomic>=2.7.16`，插件会按 `requirements.txt` 安装/升级；更新后建议重启 AstrBot，确认日志中加载到的版本。
 
 ## ⚠️ 重要注意事项
 
@@ -78,7 +80,7 @@
 
 | 资源 | 说明 |
 | :--- | :--- |
-| **[JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python)** | **本项目核心依赖库，所有接口、下载与解析功能的上游** |
+| **[JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python)** | **本项目核心依赖库（要求 jmcomic>=2.7.16），所有接口、下载与解析功能的上游** |
 | [AstrBot 官方文档](https://docs.astrbot.app) | 机器人框架使用与配置指南 |
 | [Soutubot](https://soutubot.moe/) | 提供免费的图片搜索接口 |
 

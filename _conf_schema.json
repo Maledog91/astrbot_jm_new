@@ -14,6 +14,11 @@
     "type": "string",
     "default": "小祥下本"
   },
+  "bot_name": {
+    "description": "机器人名称（用于提示语）",
+    "type": "string",
+    "default": "小祥"
+  },
   "enable_download": {
     "description": "下本功能总开关",
     "type": "bool",
@@ -53,6 +58,26 @@
     "description": "大模型场景：下载功能关闭拦截",
     "type": "string",
     "default": "有人试图使用下载功能，但该功能已被管理员关闭，请拒绝他。"
+  },
+  "min_jmcomic_version": {
+    "description": "最低可用 jmcomic 版本",
+    "type": "string",
+    "default": "2.7.16"
+  },
+  "update_notice_enabled": {
+    "description": "启用 jmcomic 新版本可用提醒（缺少库/版本过低时始终会提醒）",
+    "type": "bool",
+    "default": true
+  },
+  "update_check_interval": {
+    "description": "检查 PyPI 上 jmcomic 新版本的间隔（秒）",
+    "type": "int",
+    "default": 86400
+  },
+  "update_notice_cooldown": {
+    "description": "同一群聊/私聊的新版本提醒冷却（秒）",
+    "type": "int",
+    "default": 21600
   },
   "timeout": {
     "description": "网络请求超时时间（秒）",

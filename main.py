@@ -11,6 +11,7 @@ import shutil
 import io
 import uuid
 import unicodedata
+import importlib
 from pathlib import Path
 from astrbot.api import logger
 from astrbot.api.event import filter, AstrMessageEvent
@@ -18,13 +19,14 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api.message_components import Node, Nodes, Image, Plain, At
 
 try:
-    from PIL import Image as PILImage
+    from PIL import Image as PILImage, ImageOps as PILImageOps
 except ImportError:
     PILImage = None
+    PILImageOps = None
 
 CACHE_DIR = Path("data/plugin_data/astrbot_jm_new/cache").absolute()
 
-@register("astrbot_jm_new", "X", "小祥找本", "v1.0.2")
+@register("astrbot_jm_new", "X", "小祥找本", "v1.0.4")
 class XiaoXiangJM(Star):
     def __init__(self, context: Context, config: dict = None):
         super().__init__(context)
@@ -50,10 +52,119 @@ class XiaoXiangJM(Star):
         self.ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
         self.timeout = int(cfg.get("timeout", 30))
         self.download_lock = asyncio.Lock()
+
+        # jmcomic 更新检测
+        self.min_jmcomic_version = str(cfg.get("min_jmcomic_version", "2.7.16") or "2.7.16").strip()
+        self.update_notice_enabled = bool(cfg.get("update_notice_enabled", True))
+        try:
+            self.update_notice_cooldown = max(0, int(cfg.get("update_notice_cooldown", 21600)))
+        except Exception:
+            self.update_notice_cooldown = 21600
+        try:
+            self.update_check_interval = max(300, int(cfg.get("update_check_interval", 86400)))
+        except Exception:
+            self.update_check_interval = 86400
+        self._latest_jmcomic_version = None
+        self._jmcomic_update_notice_last = {}
+        self._jmcomic_update_task = None
         
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.clean_all_cache_now()
         asyncio.create_task(self.clean_garbage_cache_task())
+
+        available, current_version, import_error = self._get_loaded_jmcomic()
+        if available:
+            logger.info(f"【小祥找本】当前加载的 jmcomic 版本: {current_version}")
+        else:
+            logger.warning(f"【小祥找本】jmcomic 未加载: {import_error}")
+        if self.update_notice_enabled:
+            self._jmcomic_update_task = asyncio.create_task(self.jmcomic_update_check_loop())
+
+    @staticmethod
+    def _version_tuple(v):
+        nums = re.findall(r"\d+", str(v or ""))
+        parts = [int(x) for x in nums[:3]]
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts)
+
+    @staticmethod
+    def _get_loaded_jmcomic():
+        try:
+            mod = importlib.import_module("jmcomic")
+            return True, str(getattr(mod, "__version__", "") or "未知"), None
+        except Exception as e:
+            return False, None, f"{type(e).__name__}: {e}"
+
+    async def _fetch_latest_jmcomic_version(self):
+        urls = [
+            "https://pypi.org/pypi/jmcomic/json",
+            "https://pypi.doubanio.com/pypi/jmcomic/json",
+        ]
+        headers = {"User-Agent": self.ua}
+        timeout = aiohttp.ClientTimeout(total=10, connect=5)
+        for url in urls:
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url, headers=headers) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json(content_type=None)
+                        latest = str((data.get("info") or {}).get("version") or "").strip()
+                        if latest:
+                            self._latest_jmcomic_version = latest
+                            logger.info(f"【小祥找本】PyPI jmcomic 最新版本: {latest}")
+                            return latest
+            except Exception as e:
+                logger.debug(f"读取 jmcomic 最新版本失败({url}): {e}")
+        return None
+
+    async def jmcomic_update_check_loop(self):
+        while True:
+            try:
+                await self._fetch_latest_jmcomic_version()
+            except Exception as e:
+                logger.debug(f"检查 jmcomic 最新版本失败: {e}")
+            await asyncio.sleep(self.update_check_interval)
+
+    def _maybe_update_notice(self, key, msg):
+        now = time.time()
+        last = self._jmcomic_update_notice_last.get(key, 0)
+        if self.update_notice_cooldown > 0 and now - last < self.update_notice_cooldown:
+            return None
+        self._jmcomic_update_notice_last[key] = now
+        return msg
+
+    def _check_jmcomic_update_notice(self, is_download, notice_key):
+        available, version, import_error = self._get_loaded_jmcomic()
+        if not available:
+            return True, (
+                f"❌ 小祥找本缺少 jmcomic 依赖，无法使用。"
+                f"请管理员在 AstrBot 后台安装 jmcomic>={self.min_jmcomic_version} 后重启 AstrBot。"
+            )
+
+        version_text = str(version)
+        if self._version_tuple(version) < self._version_tuple(self.min_jmcomic_version):
+            msg = (
+                f"⚠️ 小祥找本需要更新 jmcomic：当前 {version_text}，"
+                f"要求 >= {self.min_jmcomic_version}。"
+                f"请在 AstrBot 后台更新依赖后重启 AstrBot。"
+            )
+            if is_download:
+                return True, msg
+            return False, self._maybe_update_notice(notice_key, msg)
+
+        if (
+            self.update_notice_enabled
+            and self._latest_jmcomic_version
+            and self._version_tuple(self._latest_jmcomic_version) > self._version_tuple(version)
+        ):
+            msg = (
+                f"💡 小祥找本检测到 jmcomic 有新版本 {self._latest_jmcomic_version}"
+                f"（当前 {version_text}），建议更新。"
+            )
+            return False, self._maybe_update_notice(notice_key, msg)
+        return False, None
 
     async def get_persona_reply(self, event: AstrMessageEvent, scene: str, fallback_msgs: list):
         try:
@@ -135,6 +246,11 @@ class XiaoXiangJM(Star):
             text = re.sub(r'\[[^\]]*\]|【[^】]*】', ' ', line)
             text = re.sub(r'[\(（]\s*C\d+\s*[\)）]|\bC\d{2,3}\b', ' ', text)
             text = re.sub(r'[\(（][^\)）]*(?:COMIC|Vol\.\d+|雑誌|\d{4}[-年]\d{1,2}[月号]|DL版|Digital|中国翻訳|汉化|漢化|無修正|英訳|Chinese|ZH|Translation)[^\)）]*[\)）]', ' ', text, flags=re.I)
+            
+            # 去除尾部类似于 1-5 或 第1话 的后缀
+            text = re.sub(r'\s+\d+(-\d+)?$', '', text)
+            text = re.sub(r'\s+第?\d+[话話卷巻]$', '', text)
+            
             pure = re.sub(r'[\(（][^\)）]*[\)）]', ' ', text)
             pure = re.split(r'[~～]', re.sub(r'\s+', ' ', pure).strip())[0].strip()
             if len(pure) >= 2: candidates.append(pure)
@@ -152,20 +268,78 @@ class XiaoXiangJM(Star):
                 
         return final_candidates
 
+    # ================= 【jmcomic 搜索与下载】 =================
     def search_jm(self, keyword):
         if len(keyword) < 2: return False, "❌ 词太短"
         try:
             from jmcomic import JmOption
             client = JmOption.default().new_jm_client()
             page = client.search_site(search_query=keyword, page=1)
-            if page.total == 0: return False, "❌ 无结果"
+            if page.total == 0:
+                return False, "❌ 无结果"
             for aid, title in page.iter_id_title():
                 album = client.get_album_detail(aid)
                 authors = ", ".join(album.author) if isinstance(album.author, list) else str(album.author)
                 return True, (aid, title, authors, 1.0)
             return False, "❌ 无结果"
-        except Exception as e: 
+        except Exception as e:
             return False, f"❌ 报错: {str(e)}"
+
+    def fetch_album_info(self, album_id):
+        try:
+            from jmcomic import JmOption
+            client = JmOption.default().new_jm_client()
+            album = client.get_album_detail(album_id)
+            title = getattr(album, "title", "") or getattr(album, "name", "") or "未知作品"
+            episodes = []
+            for idx, ep in enumerate(getattr(album, "episode_list", None) or []):
+                pid = getattr(ep, "photo_id", None) or getattr(ep, "id", None)
+                if not pid:
+                    continue
+                name = getattr(ep, "name", None) or getattr(ep, "title", None) or f"第{idx + 1}话"
+                episodes.append({"id": str(pid), "name": str(name)})
+            if not episodes:
+                episodes.append({"id": str(album_id), "name": "完整本"})
+            return title, episodes
+        except Exception as e:
+            logger.error(f"获取相册章节失败: {e}")
+            return "获取失败", []
+
+    def download_single_chapter(self, photo_id, temp_dir):
+        try:
+            from jmcomic import JmOption
+            option = JmOption.default()
+            option.dir_rule.base_dir = str(temp_dir)
+            option.download_photo(photo_id)
+        except Exception as e:
+            logger.error(f"底层下载单章 {photo_id} 失败: {e}")
+            return []
+
+        img_exts = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
+        all_files = [f for f in temp_dir.rglob('*') if f.suffix.lower() in img_exts and f.is_file()]
+        if not all_files:
+            logger.warning(f"章节 {photo_id} 下载完成但没有图片文件")
+            return []
+
+        def sort_key(f):
+            m = re.search(r'(\d+)', f.name)
+            return int(m.group(1)) if m else 999999999
+
+        all_files.sort(key=sort_key)
+        temp_pics = []
+        for idx, f in enumerate(all_files):
+            new_name = temp_dir / f"temp_{uuid.uuid4().hex}_{idx:04d}.jpg"
+            if PILImage:
+                try:
+                    img = PILImage.open(f).convert("RGB")
+                    img.thumbnail((1080, 1080))
+                    img.save(new_name, format="JPEG", quality=90, optimize=True)
+                    temp_pics.append(str(new_name))
+                except Exception:
+                    temp_pics.append(str(f))
+            else:
+                temp_pics.append(str(f))
+        return temp_pics
 
     def create_long_image(self, img_paths, out_path):
         if not PILImage: return False
@@ -190,37 +364,188 @@ class XiaoXiangJM(Star):
             logger.error(f"拼接长图失败: {e}")
             return False
 
-    def download_single_chapter(self, option, photo_id, temp_dir):
-        option.dir_rule.base_dir = str(temp_dir)
-        try: 
-            option.download_photo(photo_id)
-        except Exception as e: 
-            logger.error(f"底层下载单章 {photo_id} 失败: {e}")
-            return False
-        
-        img_exts = {'.jpg', '.jpeg', '.png', '.webp'}
-        all_files = [f for f in temp_dir.rglob('*') if f.suffix.lower() in img_exts and f.is_file()]
-        
-        def extract_num(f):
-            m = re.search(r'(\d+)', f.name)
-            return int(m.group(1)) if m else 999999
-            
-        all_files.sort(key=extract_num)
-        
-        temp_pics = []
-        for idx, f in enumerate(all_files):
-            new_name = temp_dir / f"temp_{uuid.uuid4().hex}_{idx:04d}.jpg"
-            if PILImage:
+    def _soutubot_headers(self):
+        return {
+            "User-Agent": self.ua,
+            "Accept": "application/json",
+            "Accept-Language": "zh-CN",
+            "Referer": "https://soutubot.moe/",
+        }
+
+    def _prepare_soutubot_image(self, img_bytes):
+        try:
+            if not PILImage:
+                return img_bytes, "image/jpeg", "search.jpg"
+            with PILImage.open(io.BytesIO(img_bytes)) as im:
+                fmt = str(im.format or "").upper()
+                need_convert = fmt != "JPEG" or max(im.size) > 4096 or len(img_bytes) > 5 * 1024 * 1024
+                if not need_convert:
+                    return img_bytes, "image/jpeg", "search.jpg"
+                if PILImageOps:
+                    im = PILImageOps.exif_transpose(im)
+                if getattr(im, "is_animated", False):
+                    try:
+                        im.seek(0)
+                    except Exception:
+                        pass
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    bg = PILImage.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.getchannel("A"))
+                    im = bg
+                else:
+                    im = im.convert("RGB")
+                im.thumbnail((3072, 3072), PILImage.Resampling.LANCZOS)
+                out = io.BytesIO()
+                im.save(out, format="JPEG", quality=92, optimize=True)
+                return out.getvalue(), "image/jpeg", "search.jpg"
+        except Exception as e:
+            logger.warning(f"识图图片预处理失败，按原图上传: {e}")
+            return img_bytes, "image/jpeg", "search.jpg"
+
+    @staticmethod
+    def _soutubot_form(img_bytes, content_type, filename):
+        form = aiohttp.FormData()
+        form.add_field("file", img_bytes, filename=filename, content_type=content_type)
+        form.add_field("factor", "1.2")
+        return form
+
+    async def _soutubot_fetch_result(self, session, result_id):
+        headers = self._soutubot_headers()
+        headers["Referer"] = f"https://soutubot.moe/results/{result_id}"
+        async with session.get(f"https://soutubot.moe/api/results/{result_id}", headers=headers) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"获取识图结果 HTTP {resp.status}")
+            return await resp.json(content_type=None)
+
+    async def _soutubot_job_search(self, img_bytes, content_type, filename):
+        base = "https://soutubot.moe"
+        job_id = str(uuid.uuid4())
+        headers = self._soutubot_headers()
+        timeout = aiohttp.ClientTimeout(total=max(15, min(self.timeout, 20)))
+        deadline = time.monotonic() + max(45, min(120, self.timeout * 2))
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            uploaded = False
+            last_error = None
+            for attempt in range(2):
                 try:
-                    img = PILImage.open(f).convert("RGB")
-                    img.thumbnail((1080, 1080))
-                    img.save(new_name, format="JPEG", quality=90, optimize=True)
-                    temp_pics.append(str(new_name))
-                except Exception: 
-                    temp_pics.append(str(f))
-            else: 
-                temp_pics.append(str(f))
-        return temp_pics
+                    form = self._soutubot_form(img_bytes, content_type, filename)
+                    form.add_field("image_processing_enabled", "true")
+                    form.add_field("metadata_mode", "display")
+                    form.add_field("top_k", "25")
+                    async with session.post(f"{base}/api/search/jobs/{job_id}", data=form, headers=headers) as resp:
+                        text = await resp.text()
+                        if resp.status < 200 or resp.status >= 300:
+                            raise RuntimeError(f"上传 HTTP {resp.status}: {text[:120]}")
+                        json.loads(text)
+                        uploaded = True
+                        break
+                except Exception as e:
+                    last_error = e
+                    logger.warning(f"识图上传第 {attempt + 1} 次失败: {type(e).__name__}: {e}")
+                    try:
+                        async with session.get(f"{base}/api/search/jobs/{job_id}", headers=headers) as resp:
+                            if resp.status == 200:
+                                state = (await resp.json(content_type=None)).get("state")
+                                if state:
+                                    uploaded = True
+                                    break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2 ** attempt)
+            if not uploaded:
+                raise RuntimeError(f"识图上传失败: {last_error}")
+
+            while time.monotonic() < deadline:
+                try:
+                    async with session.get(f"{base}/api/search/jobs/{job_id}", headers=headers) as resp:
+                        if resp.status == 404:
+                            raise RuntimeError("识图任务不存在")
+                        if resp.status != 200:
+                            raise RuntimeError(f"轮询 HTTP {resp.status}")
+                        status = await resp.json(content_type=None)
+                except Exception as e:
+                    last_error = e
+                    logger.warning(f"识图轮询失败: {type(e).__name__}: {e}")
+                    await asyncio.sleep(2)
+                    continue
+                state = status.get("state")
+                if state == "completed":
+                    payload = status.get("result")
+                    if not payload and status.get("result_id"):
+                        payload = await self._soutubot_fetch_result(session, status["result_id"])
+                    if payload:
+                        return payload
+                    raise RuntimeError("识图完成但没有返回结果")
+                if state == "failed":
+                    raise RuntimeError(f"识图任务失败: {status.get('error')}")
+                await asyncio.sleep(1)
+            raise RuntimeError(f"识图任务超时: {last_error}")
+
+    async def _soutubot_legacy_search(self, img_bytes, content_type, filename):
+        base = "https://soutubot.moe"
+        headers = self._soutubot_headers()
+        timeout = aiohttp.ClientTimeout(total=max(15, min(self.timeout, 25)))
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            payload = None
+            last_error = None
+            for attempt in range(3):
+                ts = int(time.time())
+                sig = str(ts * ts + len(self.ua) ** 2 + 3331358690401)
+                api_key = base64.b64encode(sig.encode()).decode()[::-1].replace("=", "")
+                post_headers = dict(headers)
+                post_headers["X-API-KEY"] = api_key
+                try:
+                    form = self._soutubot_form(img_bytes, content_type, filename)
+                    async with session.post(f"{base}/api/search", data=form, headers=post_headers) as resp:
+                        text = await resp.text()
+                        if resp.status != 200:
+                            raise RuntimeError(f"HTTP {resp.status}: {text[:120]}")
+                        payload = json.loads(text)
+                    break
+                except Exception as e:
+                    last_error = e
+                    logger.warning(f"旧识图接口第 {attempt + 1} 次失败: {type(e).__name__}: {e}")
+                    await asyncio.sleep(2 ** attempt)
+            if payload is None:
+                raise RuntimeError(f"旧识图接口失败: {last_error}")
+            if payload.get("results") or payload.get("data"):
+                return payload
+            result_id = payload.get("result_id")
+            if not result_id:
+                return payload
+            result_headers = self._soutubot_headers()
+            result_headers["Referer"] = f"https://soutubot.moe/results/{result_id}"
+            for attempt in range(3):
+                try:
+                    async with session.get(f"{base}/api/results/{result_id}", headers=result_headers) as resp:
+                        if resp.status != 200:
+                            raise RuntimeError(f"结果 HTTP {resp.status}")
+                        return await resp.json(content_type=None)
+                except Exception as e:
+                    last_error = e
+                    logger.warning(f"获取旧识图结果第 {attempt + 1} 次失败: {type(e).__name__}: {e}")
+                    await asyncio.sleep(2 ** attempt)
+            raise RuntimeError(f"获取旧识图结果失败: {last_error}")
+
+    async def _soutubot_search(self, img_bytes):
+        prepared, content_type, filename = await asyncio.to_thread(self._prepare_soutubot_image, img_bytes)
+        errors = []
+        try:
+            data = await self._soutubot_job_search(prepared, content_type, filename)
+            if data is not None:
+                return data, None
+        except Exception as e:
+            errors.append(f"job: {e}")
+            logger.warning(f"新识图接口失败: {type(e).__name__}: {e}")
+        try:
+            data = await self._soutubot_legacy_search(prepared, content_type, filename)
+            if data is not None:
+                return data, None
+        except Exception as e:
+            errors.append(f"old: {e}")
+            logger.warning(f"旧识图接口失败: {type(e).__name__}: {e}")
+        return None, " | ".join(errors)
 
     @filter.regex(r".+")
     async def on_message(self, event: AstrMessageEvent):
@@ -248,6 +573,14 @@ class XiaoXiangJM(Star):
                 msg = await self.get_persona_reply(event, self.scene_group_disabled_image, self.disabled_msg)
             yield event.plain_result(msg)
             return
+
+        if is_plugin_cmd:
+            notice_key = str(group_id) if group_id else f"private:{sender_id}"
+            blocked, update_notice = self._check_jmcomic_update_notice(is_dl_cmd, notice_key)
+            if update_notice:
+                yield event.plain_result(update_notice)
+            if blocked:
+                return
 
         if is_dl_cmd:
             if not self.enable_download:
@@ -298,25 +631,15 @@ class XiaoXiangJM(Star):
                     yield event.plain_result(f"正在后台准备，即将按序逐章下载并私发给你...")
                 
                 try:
-                    from jmcomic import JmOption
-                    
-                    def fetch_album_info(aid):
-                        opt = JmOption.default()
-                        cli = opt.new_jm_client()
-                        return opt, cli, cli.get_album_detail(aid)
-                        
-                    option, client, album_detail = await asyncio.to_thread(fetch_album_info, album_id)
-                    episodes = album_detail.episode_list
-                    
+                    album_title, episodes = await asyncio.to_thread(self.fetch_album_info, album_id)
                     if not episodes:
-                        episodes = [None] 
+                        yield event.plain_result("❌ 未能获取到章节列表。")
+                        return
                         
                     target_user_id = int(sender_id)
                     risk_blocked = False     
                     no_permission = False    
                     sent_count = 0
-                    
-                    album_title = getattr(album_detail, 'title', '') or getattr(album_detail, 'name', '') or ""
                     
                     try:
                         bot_info = await event.bot.call_action("get_login_info")
@@ -328,58 +651,29 @@ class XiaoXiangJM(Star):
                         bot_name = "小祥找本"
 
                     for i, ep in enumerate(episodes):
-                        photo_id = album_id
-                        ep_index = i + 1
-                        ep_raw_name = ""
+                        photo_id = ep["id"]
+                        ep_name = ep["name"]
                         
-                        if ep:
-                            photo_id = getattr(ep, 'photo_id', None) or getattr(ep, 'id', None)
-                            ep_raw_name = getattr(ep, 'name', None) or getattr(ep, 'title', None) or ""
-                            ep_index = getattr(ep, 'index', None) or getattr(ep, 'sort', None) or (i + 1)
-                            
-                            if not photo_id:
-                                if isinstance(ep, (tuple, list)):
-                                    photo_id = str(ep[0]) if len(ep) > 0 else None
-                                    ep_index = ep[1] if len(ep) > 1 else i + 1
-                                    ep_raw_name = str(ep[2]).strip() if len(ep) > 2 and ep[2] else ""
-                                elif isinstance(ep, dict):
-                                    photo_id = ep.get('photo_id') or ep.get('id')
-                                    ep_raw_name = ep.get('name') or ep.get('title') or ""
-                                    ep_index = ep.get('index') or ep.get('sort') or (i + 1)
-                                    
-                            if not ep_raw_name:
-                                ep_raw_name = album_title
-                                
-                        if not photo_id:
-                            logger.error(f"【小祥排查】无法从 {ep} 提取 photo_id")
-                            continue
-                            
                         temp_dir = CACHE_DIR / f"JM_{album_id}_{i}_{uuid.uuid4().hex}"
                         if temp_dir.exists(): shutil.rmtree(temp_dir)
                         temp_dir.mkdir(parents=True, exist_ok=True)
                         
-                        logger.info(f"【小祥排查】开始下载单章：第{ep_index}话 {ep_raw_name}，ID：{photo_id}")
-                        temp_pics = await asyncio.to_thread(self.download_single_chapter, option, photo_id, temp_dir)
+                        logger.info(f"【小祥排查】开始下载单章：{ep_name}，ID：{photo_id}")
+                        temp_pics = await asyncio.to_thread(self.download_single_chapter, photo_id, temp_dir)
                         
                         if not temp_pics:
-                            logger.error(f"【小祥排查】章节 {ep_index} 没有下载到图片")
+                            logger.error(f"【小祥排查】章节 {ep_name} 没有下载到图片")
                             continue
                             
-                        idx_str = str(ep_index)
-                        clean_name = re.sub(r'\s+', ' ', ep_raw_name).strip()
-                        clean_album = re.sub(r'\s+', ' ', album_title).strip()
+                        idx_str = str(i + 1)
+                        clean_name = re.sub(r'\s+', ' ', ep_name).strip()
                         
-                        if clean_name and (idx_str in clean_name or f"第{idx_str}话" in clean_name or f"第{idx_str}章" in clean_name):
+                        if clean_name and (idx_str in clean_name or f"第{idx_str}话" in clean_name):
                             text_header = clean_name
                         elif clean_name:
                             text_header = f"第{idx_str}话 {clean_name}"
                         else:
                             text_header = f"第{idx_str}话"
-                            
-                        if clean_album and clean_album not in text_header:
-                            text_header += f" - {clean_album}"
-                            
-                        text_header = text_header.replace('\n', '').replace('\r', '').strip()
 
                         long_pics = []
                         for k in range(0, len(temp_pics), 10):
@@ -401,33 +695,14 @@ class XiaoXiangJM(Star):
                         })
                         
                         for p in long_pics:
-                            content = [
-                                {"type": "image", "data": {"file": f"file://{p}"}}
-                            ]
-                            nodes_data.append({
-                                "type": "node",
-                                "data": {
-                                    "user_id": self_id,
-                                    "nickname": bot_name,
-                                    "content": content
-                                }
-                            })
+                            content = [{"type": "image", "data": {"file": f"file://{p}"}}]
+                            nodes_data.append({"type": "node", "data": {"user_id": self_id, "nickname": bot_name, "content": content}})
                                 
                         try:
                             if group_id:
-                                await event.bot.call_action(
-                                    "send_private_msg",
-                                    user_id=target_user_id,
-                                    group_id=int(group_id),
-                                    message=[{"type": "text", "data": {"text": f"正在发送【{text_header}】的聊天记录，请稍候..."}}]
-                                )
+                                await event.bot.call_action("send_private_msg", user_id=target_user_id, group_id=int(group_id), message=[{"type": "text", "data": {"text": f"正在发送【{text_header}】..."}}])
                                 await asyncio.sleep(1.5)
-                                await event.bot.call_action(
-                                    "send_private_forward_msg",
-                                    user_id=target_user_id,
-                                    group_id=int(group_id),
-                                    messages=nodes_data
-                                )
+                                await event.bot.call_action("send_private_forward_msg", user_id=target_user_id, group_id=int(group_id), messages=nodes_data)
                             else:
                                 await event.bot.call_action("send_private_forward_msg", user_id=target_user_id, messages=nodes_data)
 
@@ -438,32 +713,26 @@ class XiaoXiangJM(Star):
                             logger.error(f"【小祥排查】{text_header} 私聊发图失败: {e}")
                             if not risk_blocked and not no_permission:
                                 try:
-                                    await event.bot.call_action(
-                                        "send_private_msg",
-                                        user_id=target_user_id,
-                                        group_id=int(group_id) if group_id else None,
-                                        message=[{"type": "text", "data": {"text": "（探测消息，请忽略）"}}]
-                                    )
+                                    await event.bot.call_action("send_private_msg", user_id=target_user_id, group_id=int(group_id) if group_id else None, message=[{"type": "text", "data": {"text": "（探测消息，请忽略）"}}])
                                     risk_blocked = True
                                 except Exception:
                                     no_permission = True
                                     
                         if temp_dir.exists(): shutil.rmtree(temp_dir, ignore_errors=True)
-                        if no_permission:
-                            break
+                        if no_permission: break
                             
                     if no_permission:
-                        if group_id:
-                            yield event.chain_result([At(qq=sender_id), Plain(" ⚠️ 私发失败。本群可能禁止临时会话或未加好友，请添加小祥后私聊获取。")])
-                        else:
-                            yield event.plain_result("⚠️ 私聊发图失败。请确认是否已添加小祥为好友。")
+                        if group_id: yield event.chain_result([At(qq=sender_id), Plain(" ⚠️ 私发失败，请添加小祥后私聊获取。")])
+                        else: yield event.plain_result("⚠️ 私聊发图失败。")
                     elif risk_blocked:
-                        if group_id:
-                            yield event.chain_result([At(qq=sender_id), Plain(" ❌ 图片被风控拦截，部分章节发送失败。")])
-                        else:
-                            yield event.plain_result("❌ 图片被风控拦截，请稍后重试。")
+                        if group_id: yield event.chain_result([At(qq=sender_id), Plain(" ❌ 图片被风控拦截。")])
+                        else: yield event.plain_result("❌ 图片被风控拦截。")
                     elif sent_count > 0 and group_id:
                         yield event.chain_result([At(qq=sender_id), Plain(" ✅ 本子已全部私聊发送，请查收。")])
+                    elif sent_count == 0:
+                        err_msg = " ❌ 没有下载到图片，请管理员检查 jmcomic 版本或禁漫接口。"
+                        if group_id: yield event.chain_result([At(qq=sender_id), Plain(err_msg)])
+                        else: yield event.plain_result(err_msg.strip())
                         
                 except Exception as e:
                     logger.error(f"【小祥排查】串行任务崩溃: {traceback.format_exc()}")
@@ -524,43 +793,11 @@ class XiaoXiangJM(Star):
                 if not img_bytes: 
                     yield event.plain_result("❌ 无法读取图片数据。")
                     return
-                ts = int(time.time())
-                
-                soutubot_sig = str(ts * ts + len(self.ua) ** 2 + 3331358690401)
-                api_key = base64.b64encode(soutubot_sig.encode()).decode()[::-1].replace("=", "")
-                
-                res_json = None
-                for attempt in range(3):
-                    try:
-                        form = aiohttp.FormData()
-                        form.add_field("file", img_bytes, filename="image.jpg", content_type="image/jpeg")
-                        form.add_field("factor", "1.2")
-                        headers = {"User-Agent": self.ua, "X-API-KEY": api_key, "Referer": "https://soutubot.moe/"}
-                        async with session.post("https://soutubot.moe/api/search", data=form, headers=headers) as resp:
-                            res_json = await resp.json(content_type=None); break
-                    except Exception as e:
-                        if attempt == 2: 
-                            yield event.plain_result("❌ 连接识图服务器失败，请检查网络。")
-                            return
-                        await asyncio.sleep(2)
-            result_id = res_json.get("result_id") if res_json else None
-            if not result_id: 
-                yield event.plain_result("❌ 识图接口未返回任务ID。")
+            data, search_error = await self._soutubot_search(img_bytes)
+            if search_error:
+                logger.warning(f"【小祥找本】识图失败: {search_error}")
+                yield event.plain_result("❌ 识图服务器暂时不可用，已自动重试仍失败，请稍后再试。")
                 return
-            await asyncio.sleep(2.5)
-            res_headers = {"User-Agent": self.ua, "Referer": f"https://soutubot.moe/results/{result_id}"}
-            raw_text = None
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
-                for attempt in range(3):
-                    try:
-                        async with session.get(f"https://soutubot.moe/api/results/{result_id}", headers=res_headers) as resp:
-                            raw_text = await resp.text(); break
-                    except Exception as e:
-                        if attempt == 2: 
-                            yield event.plain_result("❌ 获取识图结果时网络断开。")
-                            return
-                        await asyncio.sleep(2)
-            data = json.loads(raw_text)
             data_list = data.get("data", []) or data.get("results", [])
             if not data_list: 
                 yield event.plain_result("❌ 没有搜到相似的图呢。")
